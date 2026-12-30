@@ -1,0 +1,13 @@
+[Unit]
+Description=Local HDMI control for Pi MQTT
+
+[Socket]
+ListenStream=/run/pi-mqtt-display.sock
+SocketUser=root
+SocketGroup=pi-mqtt
+SocketMode=0660
+Accept=yes
+MaxConnections=4
+
+[Install]
+WantedBy=sockets.target

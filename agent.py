@@ -15,6 +15,7 @@ import time
 
 import paho.mqtt.client as mqtt
 
+from display import ALL, PORTS, POWER, connected_hdmi, local_state
 from settings import ACTIONS, load
 from telemetry import Collector, PACKAGE_STATE
 
@@ -77,6 +78,9 @@ class Agent:
         self.birth = f'{config["discovery_prefix"]}/status'
         self.discovery_topic = f'{config["discovery_prefix"]}/device/pi_mqtt_{self.id}/config'
         self.actions = set(config["actions"])
+        self.display_enabled = config["display_controls"]
+        self.displays = {}
+        self.display_targets = set()
         self.commands = Queue(maxsize=16)
         self.refresh = Event()
         self.stop = Event()
@@ -99,7 +103,7 @@ class Agent:
             return
         logging.info("Connected to MQTT")
         subscriptions = [(self.birth, mqtt.SubscribeOptions(qos=0))]
-        if self.actions:
+        if self.actions or self.display_enabled:
             subscriptions.append((f"{self.root}/command/+",
                                   mqtt.SubscribeOptions(qos=0, retainAsPublished=True, retainHandling=2)))
         client.subscribe(subscriptions)
@@ -122,14 +126,20 @@ class Agent:
                 self.refresh.set()
             return
         prefix = f"{self.root}/command/"
-        if not message.topic.startswith(prefix) or message.retain or message.payload != b"PRESS":
+        if not message.topic.startswith(prefix) or message.retain:
             return
         action = message.topic.removeprefix(prefix)
-        if action in self.actions:
+        display_command = (self.display_enabled and action in {*PORTS, ALL}
+                           and message.payload in {b"ON", b"OFF"})
+        if display_command or (action in self.actions and message.payload == b"PRESS"):
             try:
-                self.commands.put_nowait((time.monotonic(), action))
+                self.commands.put_nowait((time.monotonic(), action, message.payload))
             except Full:
                 logging.warning("MQTT command queue is full")
+
+    def device(self):
+        return {"identifiers": [f"pi_mqtt_{self.id}"], "name": self.config["name"],
+                "manufacturer": "Raspberry Pi", "model": self.collector.model}
 
     def discovery(self):
         components = {}
@@ -166,19 +176,64 @@ class Agent:
         add("apt_packages", "update", "APT packages", entity_category="config", state_topic=state_topic,
             value_template="{{ value_json.apt_update | to_json }}", **install)
         return {
-            "device": {"identifiers": [f"pi_mqtt_{self.id}"], "name": self.config["name"],
-                       "manufacturer": "Raspberry Pi", "model": self.collector.model},
+            "device": self.device(),
             "origin": {"name": "pi-mqtt"},
             "components": components,
         }
 
+    def publish_displays(self, outputs, current, refresh=False):
+        targets = {key for key, name in PORTS.items() if name in outputs}
+        if len(targets) > 1:
+            targets.add(ALL)
+        for key in (*PORTS, ALL):
+            if refresh or (key in targets) != (key in self.display_targets):
+                topic = f'{self.config["discovery_prefix"]}/switch/pi_mqtt_{self.id}/{key}/config'
+                payload = ""
+                if key in targets:
+                    entity_id = self.id.replace("-", "_")
+                    payload = json.dumps({
+                        "device": self.device(), "origin": {"name": "pi-mqtt"},
+                        "name": "All HDMI displays" if key == ALL else "HDMI " + key[-1],
+                        "unique_id": f"pi_mqtt_{self.id}_{key}",
+                        "default_entity_id": f"switch.{entity_id}_{key}",
+                        "state_topic": f"{self.root}/display",
+                        "value_template": "{{ value_json.get('" + key + "') }}",
+                        "command_topic": f"{self.root}/command/{key}",
+                        "retain": False,
+                        "availability_mode": "all",
+                        "availability": [
+                            {"topic": f"{self.root}/availability"},
+                            {"topic": f"{self.root}/display", "value_template":
+                             "{{ 'online' if '" + key + "' in value_json else 'offline' }}"},
+                        ],
+                    })
+                self.publish(topic, payload)
+        if refresh or current != self.displays:
+            self.publish(f"{self.root}/display", json.dumps(current))
+        self.displays = current
+        self.display_targets = targets
+
+    def display_state(self, outputs, operation=None, target=None):
+        try:
+            return local_state(outputs, operation, target)
+        except (OSError, ValueError):
+            if self.displays or operation:
+                logging.warning("Could not read or set HDMI output power")
+            return {}
+
     def run_commands(self):
         for _ in range(4):
             try:
-                received, action = self.commands.get_nowait()
+                received, action, payload = self.commands.get_nowait()
             except Empty:
                 return
             if time.monotonic() - received > 5 or not self.client.is_connected():
+                continue
+            if action in {*PORTS, ALL}:
+                power = payload.decode("ascii")
+                if action in self.displays and power in POWER:
+                    outputs = connected_hdmi()
+                    self.publish_displays(outputs, self.display_state(outputs, power, action))
                 continue
             try:
                 subprocess.run(["/usr/bin/systemctl", "--no-ask-password", "--no-block", "start",
@@ -194,6 +249,7 @@ class Agent:
         self.client.connect_async(self.config["host"], self.config["port"], keepalive=30, clean_start=True)
         self.client.loop_start()
         next_sample = 0
+        next_display = 0
         last_packages = None
         try:
             while not self.stop.is_set():
@@ -208,6 +264,10 @@ class Agent:
                             discovery["components"] = {key: value for key, value in discovery["components"].items()
                                                        if "unique_id" in value}
                             self.publish(self.discovery_topic, json.dumps(discovery))
+                    if refresh or time.monotonic() >= next_display:
+                        outputs = connected_hdmi() if self.display_enabled else set()
+                        self.publish_displays(outputs, self.display_state(outputs), refresh=refresh)
+                        next_display = time.monotonic() + 5
                     self.run_commands()
                     try:
                         packages = PACKAGE_STATE.stat().st_mtime_ns
