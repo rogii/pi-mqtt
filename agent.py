@@ -16,7 +16,8 @@ import time
 
 import paho.mqtt.client as mqtt
 
-from display import ALL, PORTS, POWER, connected_hdmi, local_state
+from display import (ALL, ORIENTATION_COMMANDS, ORIENTATIONS, PORTS, POWER, connected_hdmi,
+                     local_state, read_orientation, write_orientation)
 from release import REPORT, installed_version, status as release_status
 from settings import ACTIONS, RELEASE_ACTIONS, load
 from telemetry import Collector, PACKAGE_STATE
@@ -116,7 +117,7 @@ class Agent:
             return
         logging.info("Connected to MQTT")
         subscriptions = [(self.birth, mqtt.SubscribeOptions(qos=0))]
-        if self.actions or self.display_enabled:
+        if self.actions or self.display_enabled or self.config.get("kiosk_orientation"):
             subscriptions.append((f"{self.root}/command/+",
                                   mqtt.SubscribeOptions(qos=0, retainAsPublished=True, retainHandling=2)))
         client.subscribe(subscriptions)
@@ -144,7 +145,9 @@ class Agent:
         action = message.topic.removeprefix(prefix)
         display_command = (self.display_enabled and action in {*PORTS, ALL}
                            and message.payload in {b"ON", b"OFF"})
-        if display_command or (action in self.actions and message.payload == b"PRESS"):
+        orientation_command = (self.config.get("kiosk_orientation") and action in ORIENTATION_COMMANDS
+                               and message.payload in {b"Landscape", b"Portrait"})
+        if display_command or orientation_command or (action in self.actions and message.payload == b"PRESS"):
             try:
                 self.commands.put_nowait((time.monotonic(), action, message.payload))
             except Full:
@@ -155,7 +158,7 @@ class Agent:
                 "manufacturer": "Raspberry Pi", "model": self.collector.model,
                 "sw_version": self.version}
 
-    def discovery(self):
+    def discovery(self, orientation_ports=()):
         components = {}
         state_topic = f"{self.root}/host"
         availability = [{"topic": f"{self.root}/availability"}]
@@ -185,6 +188,17 @@ class Agent:
                     command_topic=f"{self.root}/command/{action}", payload_press="PRESS", retain=False)
             else:
                 components[action] = {"platform": "button"}
+        for key, port in ORIENTATION_COMMANDS.items():
+            if port in orientation_ports:
+                display_topic = f"{self.root}/display"
+                add(key, "select", f"HDMI {port[-1]} kiosk orientation", entity_category="config",
+                    options=list(ORIENTATIONS), command_topic=f"{self.root}/command/{key}",
+                    state_topic=display_topic, value_template="{{ value_json.get('" + key + "') }}",
+                    retain=False, availability_mode="all",
+                    availability=availability + [{"topic": display_topic, "value_template":
+                        "{{ 'online' if '" + key + "' in value_json else 'offline' }}"}])
+            else:
+                components[key] = {"platform": "select"}
         install = ({"command_topic": f"{self.root}/command/upgrade", "payload_install": "PRESS"}
                    if "upgrade" in self.actions else {})
         add("apt_packages", "update", "APT packages", entity_category="config", state_topic=state_topic,
@@ -200,8 +214,24 @@ class Agent:
             "components": components,
         }
 
+    def orientation_ports(self, outputs):
+        return {port for port, output in PORTS.items()
+                if self.config.get("kiosk_orientation") and output in outputs}
+
+    def publish_discovery(self, orientation_ports):
+        discovery = self.discovery(orientation_ports)
+        self.publish(self.discovery_topic, json.dumps(discovery))
+        # Empty component configs remove earlier entities before publishing the active config.
+        components = discovery["components"]
+        if any("unique_id" not in component for component in components.values()):
+            discovery["components"] = {key: value for key, value in components.items() if "unique_id" in value}
+            self.publish(self.discovery_topic, json.dumps(discovery))
+
     def publish_displays(self, outputs, current, refresh=False):
-        targets = {key for key, name in PORTS.items() if name in outputs}
+        orientation_ports = self.orientation_ports(outputs)
+        current = {**current, **{key: read_orientation(port) for key, port in ORIENTATION_COMMANDS.items()
+                                if port in orientation_ports}}
+        targets = {key for key, name in PORTS.items() if self.display_enabled and name in outputs}
         if len(targets) > 1:
             targets.add(ALL)
         for key in (*PORTS, ALL):
@@ -248,6 +278,17 @@ class Agent:
                 return
             if time.monotonic() - received > 5 or not self.client.is_connected():
                 continue
+            if action in ORIENTATION_COMMANDS:
+                outputs = connected_hdmi()
+                port = ORIENTATION_COMMANDS[action]
+                if port in self.orientation_ports(outputs):
+                    try:
+                        write_orientation(port, payload.decode("ascii"))
+                        power_outputs = outputs if self.display_enabled else set()
+                        self.publish_displays(outputs, self.display_state(power_outputs))
+                    except (OSError, ValueError):
+                        logging.warning("Could not save kiosk orientation for %s", port)
+                continue
             if action in {*PORTS, ALL}:
                 power = payload.decode("ascii")
                 if action in self.displays and power in POWER:
@@ -276,22 +317,21 @@ class Agent:
         next_sample = 0
         next_display = 0
         last_reports = None
+        last_orientation_ports = set()
         try:
             while not self.stop.is_set():
                 if self.client.is_connected():
                     refresh = self.refresh.is_set()
                     if refresh:
                         self.refresh.clear()
-                        discovery = self.discovery()
-                        self.publish(self.discovery_topic, json.dumps(discovery))
-                        # Empty component configs remove earlier buttons. Follow with the complete active config.
-                        if not set(BUTTON_ACTIONS).issubset(self.actions):
-                            discovery["components"] = {key: value for key, value in discovery["components"].items()
-                                                       if "unique_id" in value}
-                            self.publish(self.discovery_topic, json.dumps(discovery))
                     if refresh or time.monotonic() >= next_display:
-                        outputs = connected_hdmi() if self.display_enabled else set()
-                        self.publish_displays(outputs, self.display_state(outputs), refresh=refresh)
+                        outputs = connected_hdmi() if self.display_enabled or self.config.get("kiosk_orientation") else set()
+                        orientation_ports = self.orientation_ports(outputs)
+                        if refresh or orientation_ports != last_orientation_ports:
+                            self.publish_discovery(orientation_ports)
+                            last_orientation_ports = orientation_ports
+                        power_outputs = outputs if self.display_enabled else set()
+                        self.publish_displays(outputs, self.display_state(power_outputs), refresh=refresh)
                         next_display = time.monotonic() + 5
                     self.run_commands()
                     reports = tuple(map(report_stamp, (PACKAGE_STATE, REPORT)))

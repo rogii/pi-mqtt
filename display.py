@@ -9,12 +9,39 @@ import socket
 import stat
 import subprocess
 import sys
+import tempfile
 
 DRM = Path("/sys/class/drm")
 SOCKET = "/run/pi-mqtt-display.sock"
 PORTS = {"hdmi_1": "HDMI-A-1", "hdmi_2": "HDMI-A-2"}
 ALL = "all_hdmi"
 POWER = {"ON", "OFF"}
+ORIENTATIONS = ("Landscape", "Portrait")
+ORIENTATION_DIR = Path("/var/lib/pi-mqtt-orientation")
+ORIENTATION_COMMANDS = {f"{port}_orientation": port for port in PORTS}
+
+
+def read_orientation(port):
+    try:
+        value = (ORIENTATION_DIR / port).read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeError):
+        return "Landscape"
+    return value if value in ORIENTATIONS else "Landscape"
+
+
+def write_orientation(port, value):
+    if port not in PORTS or value not in ORIENTATIONS:
+        raise ValueError("Invalid kiosk orientation")
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=ORIENTATION_DIR,
+                                     delete=False) as output:
+        staged = Path(output.name)
+        try:
+            output.write(value + "\n")
+            output.flush()
+            staged.chmod(0o644)
+            staged.replace(ORIENTATION_DIR / port)
+        finally:
+            staged.unlink(missing_ok=True)
 
 
 def connected_hdmi(drm=DRM):

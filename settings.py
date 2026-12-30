@@ -26,6 +26,7 @@ def load(path=CONFIG):
     config.setdefault("name", hostname)
     config.setdefault("tls", True)
     config.setdefault("display_controls", True)
+    config.setdefault("kiosk_orientation", False)
     config.setdefault("port", 8883 if config["tls"] else 1883)
     config.setdefault("discovery_prefix", "homeassistant")
     config.setdefault("interval", 30)
@@ -34,7 +35,7 @@ def load(path=CONFIG):
     for key in ("host", "username", "password", "name"):
         if not isinstance(config.get(key), str) or not config[key].strip():
             raise ValueError(f"{key} must be a non-empty string")
-    for key in ("tls", "display_controls"):
+    for key in ("tls", "display_controls", "kiosk_orientation"):
         if type(config[key]) is not bool:
             raise ValueError(f"{key} must be true or false")
     for key, lower, upper in (("port", 1, 65535), ("interval", 5, 3600)):
