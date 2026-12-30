@@ -1,0 +1,7 @@
+__pycache__/
+/mqtt.json
+/.venv/
+*.key
+*.pem
+!/release-keys/dev.pem
+!/release-keys/production.pem

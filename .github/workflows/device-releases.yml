@@ -1,0 +1,132 @@
+name: Device releases
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Release channel
+        type: choice
+        options: [dev, production]
+        default: dev
+        required: true
+      version:
+        description: Release version without a leading v
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify-packaging:
+    name: Verify Pi MQTT packaging
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Validate source and installer archive
+        run: |
+          scratch=$(mktemp -d)
+          trap 'rm -rf -- "$scratch"' EXIT
+          git archive --prefix=pi-mqtt/ --format=tar.gz HEAD > "$scratch/source.tar.gz"
+          tar -xzf "$scratch/source.tar.gz" -C "$scratch"
+          cd "$scratch/pi-mqtt"
+          bash -n install.sh
+          python3 -m compileall -q .
+          python3 -m venv "$scratch/venv"
+          "$scratch/venv/bin/python" -m pip install --require-hashes -r requirements.txt
+          "$scratch/venv/bin/python" -B agent.py --validate-config mqtt.example.json
+          test -x install.sh
+          test -f LICENSE
+          test -f systemd/pi-mqtt.service
+
+  sign:
+    name: Build and sign Pi MQTT archive
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    needs: verify-packaging
+    environment: device-release-${{ inputs.environment }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.sign.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Package, sign and verify
+        id: sign
+        shell: bash
+        env:
+          CHANNEL: ${{ inputs.environment }}
+          VERSION: ${{ inputs.version }}
+          RELEASE_PRIVATE_KEY: ${{ secrets.PI_MQTT_RELEASE_PRIVATE_KEY }}
+          EXPECTED_PUBLIC_KEY: ${{ vars.PI_MQTT_RELEASE_PUBLIC_KEY_SHA256 }}
+        run: |
+          core='(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'
+          case "$CHANNEL" in
+            dev) pattern="^${core}-rc\\.(0|[1-9][0-9]*)$" ;;
+            production) pattern="^${core}$" ;;
+            *) exit 1 ;;
+          esac
+          if [[ ! "$VERSION" =~ $pattern ]]; then
+            echo "Enter a release version matching the selected channel." >&2
+            exit 1
+          fi
+          : "${RELEASE_PRIVATE_KEY:?Configure the environment signing secret.}"
+          : "${EXPECTED_PUBLIC_KEY:?Configure the environment public key fingerprint.}"
+          umask 077
+          key=$(mktemp)
+          trap 'rm -f -- "$key"' EXIT
+          printf '%s\n' "$RELEASE_PRIVATE_KEY" > "$key"
+          unset RELEASE_PRIVATE_KEY
+          public_key="release-keys/$CHANNEL.pem"
+          fingerprint=$(openssl pkey -pubin -in "$public_key" -outform DER | sha256sum | cut -d ' ' -f 1)
+          if [[ "$fingerprint" != "$EXPECTED_PUBLIC_KEY" ]]; then
+            echo "The public key fingerprint does not match the environment configuration." >&2
+            exit 1
+          fi
+          mkdir artifacts
+          bundle="artifacts/pi-mqtt-v$VERSION.tar.gz"
+          git archive --prefix=pi-mqtt/ --format=tar.gz "$GITHUB_SHA" > "$bundle"
+          openssl dgst -sha256 -sign "$key" -out "$bundle.sig" "$bundle"
+          openssl dgst -sha256 -verify "$public_key" -signature "$bundle.sig" "$bundle"
+          printf 'tag=v%s\n' "$VERSION" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signed-pi-mqtt
+          path: artifacts/
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    name: Publish signed archive to GitHub Releases
+    needs: sign
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    concurrency:
+      group: device-release-publish-${{ inputs.environment }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signed-pi-mqtt
+          path: artifacts
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          CHANNEL: ${{ inputs.environment }}
+          RELEASE_TAG: ${{ needs.sign.outputs.tag }}
+        run: |
+          flags=()
+          if [[ "$CHANNEL" == dev ]]; then
+            flags+=(--prerelease --latest=false)
+          fi
+          gh release create "$RELEASE_TAG" --target "$GITHUB_SHA" \
+            --title "Pi MQTT $RELEASE_TAG" --generate-notes "${flags[@]}" artifacts/*

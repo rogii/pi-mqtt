@@ -1,0 +1,11 @@
+[Unit]
+Description=Check for Raspberry Pi package updates daily
+
+[Timer]
+OnCalendar=*-*-* 03:00:00
+RandomizedDelaySec=45min
+Persistent=true
+Unit=pi-mqtt-host@check.service
+
+[Install]
+WantedBy=timers.target

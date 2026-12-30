@@ -1,0 +1,21 @@
+[Unit]
+Description=Raspberry Pi diagnostics over MQTT
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=pi-mqtt
+LoadCredential=mqtt.json:/etc/pi-mqtt/mqtt.json
+ExecStart=/usr/local/lib/pi-mqtt/venv/bin/python -Bu /usr/local/lib/pi-mqtt/agent.py
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,13 @@
+[Unit]
+Description=Raspberry Pi maintenance (%i)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+StateDirectory=pi-mqtt-host
+StateDirectoryMode=0755
+ExecStart=/usr/bin/python3 -Bu /usr/local/lib/pi-mqtt/host_action.py %i
+ExecStopPost=/usr/bin/python3 -Bu /usr/local/lib/pi-mqtt/host_action.py record-failure
+TimeoutStartSec=45min
+UMask=0022

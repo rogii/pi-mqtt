@@ -1,0 +1,100 @@
+# Pi MQTT
+
+Pi MQTT publishes Raspberry Pi health and maintenance data over MQTT 5. Home Assistant discovers one device per Pi. The agent runs under systemd on Raspberry Pi OS Bookworm or Trixie with Python 3.11 or later.
+
+## What it reports
+
+| Area | Data |
+| --- | --- |
+| Network | Hostname, primary IPv4 and IPv6 addresses, default interface and gateways. The IPv4 sensor's attributes list addresses and prefix lengths by interface. Wi-Fi signal is shown when the driver reports it. |
+| System | Hardware model, OS, kernel, architecture, uptime, last boot, CPU utilization, temperature and one-minute load average. |
+| Storage and memory | Root filesystem space and inode utilization, available RAM, memory utilization and swap usage. |
+| Health | Undervoltage and fan speed when reported by the kernel, the Debian reboot-required flag, failed systemd units and the state of selected services. |
+| APT | Pending updates, installed and candidate versions, time of the last successful check and current maintenance status. Home Assistant exposes an update entity for installing the pending set. |
+
+Unavailable readings are reported as `null`. CPU utilization is calculated between samples. The undervoltage alarm uses the Raspberry Pi kernel's `rpi_volt` driver.
+
+## Install on each Pi
+
+1. Set up a dedicated MQTT account for the Pi and grant the [broker permissions](#broker-permissions) below.
+2. Clone the repository or extract a release on the Pi. Create a private configuration file and edit the example values.
+
+   ```sh
+   git clone https://github.com/rogii/pi-mqtt.git
+   cd pi-mqtt
+   install -m 0600 mqtt.example.json mqtt.json
+   nano mqtt.json
+   sudo ./install.sh --config mqtt.json
+   ```
+
+3. Check the service and run the first package check when ready.
+
+   ```sh
+   systemctl status pi-mqtt pi-mqtt-package-check.timer
+   journalctl -u pi-mqtt -b
+   sudo systemctl start pi-mqtt-host@check.service
+   ```
+
+The installer saves settings in the root-owned `/etc/pi-mqtt/mqtt.json`. The unprivileged agent receives the file through systemd credentials. Edit it with `sudoedit /etc/pi-mqtt/mqtt.json` and apply changes with `sudo systemctl restart pi-mqtt`. Run `sudo ./install.sh` again from a newer checkout to update the agent and preserve its settings.
+
+- `id` and `name` default to the hostname. Set an explicit, unique `id` if hostnames can change or are shared. IDs accept up to 48 lowercase ASCII letters, digits, hyphens and underscores.
+- `tls` defaults to `true`. For a private CA, set `ca_file` to an absolute path that the service can read, for example `/etc/pi-mqtt/broker-ca.pem`.
+- `interval` sets the sampling interval in seconds and defaults to 30.
+- `services` lists systemd units to watch, for example `ssh.service` or your application service.
+- `actions` defaults to `["check", "upgrade", "reboot", "poweroff"]`. Use a subset or an empty list to limit MQTT actions. The daily timer checks for APT updates between 03:00 and 03:45 in the Pi's local time. Package installation requires a separate action.
+- `discovery_prefix` must match Home Assistant and defaults to `homeassistant`.
+
+## Broker permissions
+
+For Mosquitto with file-based authentication, add the account to the existing password file. Substitute the path from the broker's `password_file` setting.
+
+```sh
+sudo mosquitto_passwd /etc/mosquitto/passwd pi_example
+```
+
+Add the following to the existing `acl_file`. The example assumes Pi ID `pi-example` and a Home Assistant account named `homeassistant`. Add the Home Assistant rules under its existing `user` block.
+
+```text
+user pi_example
+topic write homeassistant/device/pi_mqtt_pi-example/config
+topic read homeassistant/status
+topic write pi-mqtt/pi-example/availability
+topic write pi-mqtt/pi-example/host
+topic read pi-mqtt/pi-example/command/+
+
+user homeassistant
+topic write homeassistant/status
+topic read homeassistant/device/pi_mqtt_pi-example/config
+topic read pi-mqtt/pi-example/availability
+topic read pi-mqtt/pi-example/host
+topic write pi-mqtt/pi-example/command/+
+```
+
+Reload the running broker after editing these files. For a systemd installation, send SIGHUP with `sudo systemctl kill --signal=HUP --kill-whom=main mosquitto.service`. [Mosquitto configuration reference](https://mosquitto.org/man/mosquitto-conf-5.html)
+
+Publish `PRESS` without retain to `pi-mqtt/<id>/command/<action>`. Restrict writes to the command topics to Home Assistant and authorized operators. The agent uses a fresh MQTT session on reconnect and discards retained commands. PolicyKit authorizes only the four fixed maintenance units for the agent. APT and power actions share a local lock.
+
+Discovery, host status and availability are retained. For permanent removal, stop the agent and publish an empty retained payload to the discovery topic from an authorized account. Clear the retained host and availability topics as well if you are retiring the ID.
+
+## Signed releases
+
+Each release archive has a detached signature. Use the public key for the corresponding channel from a trusted copy of this repository. A development release is a prerelease. Production release jobs require environment approval.
+
+```sh
+openssl dgst -sha256 -verify release-keys/production.pem \
+  -signature pi-mqtt-v1.0.0.tar.gz.sig pi-mqtt-v1.0.0.tar.gz
+```
+
+A maintainer can run **Device releases** from `main` to build and publish a signed archive. Use a version such as `0.1.0-rc.1` for dev or `0.1.0` for production. The workflow does not install releases on any device.
+
+## Troubleshooting
+
+```sh
+sudo /usr/local/lib/pi-mqtt/venv/bin/python -B /usr/local/lib/pi-mqtt/agent.py --validate-config /etc/pi-mqtt/mqtt.json
+journalctl -u pi-mqtt -b
+sudo journalctl -u 'pi-mqtt-host@*' -b
+```
+
+The APT status becomes `failed` when refreshing package lists, simulating upgrades or installing updates fails. The count and package list continue to show the last successful check. The maintenance service journal contains the full APT output.
+
+Pi MQTT is licensed under the [GNU General Public License v3.0](LICENSE).

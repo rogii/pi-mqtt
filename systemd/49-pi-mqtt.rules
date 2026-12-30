@@ -1,0 +1,10 @@
+polkit.addRule(function(action, subject) {
+    var units = ["pi-mqtt-host@check.service", "pi-mqtt-host@upgrade.service",
+                 "pi-mqtt-host@reboot.service", "pi-mqtt-host@poweroff.service"];
+    if (subject.user === "pi-mqtt" &&
+        action.id === "org.freedesktop.systemd1.manage-units" &&
+        action.lookup("verb") === "start" &&
+        units.indexOf(action.lookup("unit")) !== -1) {
+        return polkit.Result.YES;
+    }
+});

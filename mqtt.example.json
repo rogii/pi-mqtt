@@ -1,0 +1,11 @@
+{
+  "host": "mqtt.example.org",
+  "port": 8883,
+  "tls": true,
+  "username": "pi_example",
+  "password": "replace-me",
+  "interval": 30,
+  "discovery_prefix": "homeassistant",
+  "actions": ["check", "upgrade", "reboot", "poweroff"],
+  "services": ["ssh.service"]
+}

@@ -1,0 +1,258 @@
+"""Publish Raspberry Pi diagnostics and maintenance controls over MQTT."""
+
+import argparse
+from hashlib import sha256
+import json
+import logging
+import os
+from pathlib import Path
+from queue import Empty, Full, Queue
+import signal
+import ssl
+import subprocess
+from threading import Event
+import time
+
+import paho.mqtt.client as mqtt
+
+from settings import ACTIONS, load
+from telemetry import Collector, PACKAGE_STATE
+
+SENSORS = {
+    "hostname": ("Hostname", {}),
+    "ipv4": ("IPv4 address", {"json_attributes_template": "{{ value_json.network_details | to_json }}"}),
+    "ipv6": ("IPv6 address", {}),
+    "default_interface": ("Default network interface", {}),
+    "gateway_ipv4": ("IPv4 gateway", {}),
+    "gateway_ipv6": ("IPv6 gateway", {}),
+    "wifi_signal": ("Wi-Fi signal", {"device_class": "signal_strength", "unit_of_measurement": "dBm"}),
+    "os": ("Operating system", {}),
+    "kernel": ("Kernel", {}),
+    "architecture": ("Architecture", {}),
+    "boot_time": ("Last boot", {"device_class": "timestamp"}),
+    "uptime": ("Uptime", {"device_class": "duration", "unit_of_measurement": "s"}),
+    "cpu_usage": ("CPU usage", {"unit_of_measurement": "%"}),
+    "load_1m": ("Load average (1 min)", {"state_class": "measurement"}),
+    "cpu_temperature": ("CPU temperature", {"device_class": "temperature", "unit_of_measurement": "°C"}),
+    "fan_rpm": ("Fan speed", {"unit_of_measurement": "rpm"}),
+    "memory_available": ("Available RAM", {"device_class": "data_size", "unit_of_measurement": "MiB"}),
+    "memory_usage": ("RAM used", {"unit_of_measurement": "%"}),
+    "swap_used": ("Swap used", {"device_class": "data_size", "unit_of_measurement": "MiB"}),
+    "disk_free": ("Root filesystem free", {"device_class": "data_size", "unit_of_measurement": "GiB"}),
+    "disk_usage": ("Root filesystem used", {"unit_of_measurement": "%"}),
+    "disk_inode_usage": ("Root filesystem inodes used", {"unit_of_measurement": "%"}),
+    "failed_units": ("Failed systemd units", {}),
+    "service_health": ("Watched services not active",
+                       {"json_attributes_template": "{{ value_json.service_details | to_json }}"}),
+    "packages_pending": ("APT updates pending",
+                         {"json_attributes_template": "{{ value_json.package_details | to_json }}"}),
+    "packages_checked": ("Last successful APT check", {"device_class": "timestamp"}),
+    "package_status": ("APT maintenance status", {}),
+}
+
+
+def update_state(status):
+    phase = status["package_status"]
+    count = status["packages_pending"]
+    value = {"in_progress": phase == "installing"}
+    if count is not None:
+        value.update(installed_version="Up to date", latest_version="Up to date",
+                     release_summary="No packages are pending.")
+        if count:
+            packages = status["package_details"]["packages"]
+            fingerprint = sha256(json.dumps(packages, sort_keys=True).encode()).hexdigest()[:10]
+            value.update(installed_version="Installed package set",
+                         latest_version=f"{count} pending ({fingerprint})",
+                         release_summary="See APT updates pending for the list of packages.")
+        if phase == "failed":
+            value["release_summary"] = "The last APT operation failed. See the systemd journal."
+    return value
+
+
+class Agent:
+    def __init__(self, config):
+        self.config = config
+        self.id = config["id"]
+        self.root = f"pi-mqtt/{self.id}"
+        self.birth = f'{config["discovery_prefix"]}/status'
+        self.discovery_topic = f'{config["discovery_prefix"]}/device/pi_mqtt_{self.id}/config'
+        self.actions = set(config["actions"])
+        self.commands = Queue(maxsize=16)
+        self.refresh = Event()
+        self.stop = Event()
+        self.collector = Collector()
+        self.client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=f"pi-mqtt-{self.id}",
+                                  protocol=mqtt.MQTTv5)
+        self.client.username_pw_set(config["username"], config["password"])
+        if config["tls"]:
+            self.client.tls_set_context(ssl.create_default_context(cafile=config.get("ca_file") or None))
+        self.client.will_set(f"{self.root}/availability", "offline", qos=1, retain=True)
+        self.client.on_connect = self.on_connect
+        self.client.on_subscribe = self.on_subscribe
+        self.client.on_message = self.on_message
+        self.client.on_publish = self.on_publish
+        self.client.max_queued_messages_set(16)
+
+    def on_connect(self, client, userdata, flags, reason, properties):
+        if reason.is_failure:
+            logging.error("MQTT connection refused: %s", reason)
+            return
+        logging.info("Connected to MQTT")
+        subscriptions = [(self.birth, mqtt.SubscribeOptions(qos=0))]
+        if self.actions:
+            subscriptions.append((f"{self.root}/command/+",
+                                  mqtt.SubscribeOptions(qos=0, retainAsPublished=True, retainHandling=2)))
+        client.subscribe(subscriptions)
+        self.refresh.set()
+
+    @staticmethod
+    def on_subscribe(client, userdata, mid, reasons, properties):
+        for reason in reasons:
+            if reason.is_failure:
+                logging.error("MQTT subscription rejected: %s", reason)
+
+    @staticmethod
+    def on_publish(client, userdata, mid, reason, properties):
+        if reason.is_failure:
+            logging.error("MQTT publish rejected: %s", reason)
+
+    def on_message(self, client, userdata, message):
+        if message.topic == self.birth:
+            if message.payload == b"online":
+                self.refresh.set()
+            return
+        prefix = f"{self.root}/command/"
+        if not message.topic.startswith(prefix) or message.retain or message.payload != b"PRESS":
+            return
+        action = message.topic.removeprefix(prefix)
+        if action in self.actions:
+            try:
+                self.commands.put_nowait((time.monotonic(), action))
+            except Full:
+                logging.warning("MQTT command queue is full")
+
+    def discovery(self):
+        components = {}
+        state_topic = f"{self.root}/host"
+        availability = [{"topic": f"{self.root}/availability"}]
+        entity_id = self.id.replace("-", "_")
+
+        def add(key, component, name, **options):
+            components[key] = {"platform": component, "name": name,
+                               "unique_id": f"pi_mqtt_{self.id}_{key}",
+                               "default_entity_id": f"{component}.{entity_id}_{key}",
+                               "availability": options.pop("availability", availability), **options}
+
+        for key, (name, options) in SENSORS.items():
+            attributes = {"json_attributes_topic": state_topic} if "json_attributes_template" in options else {}
+            add(key, "sensor", name, entity_category="diagnostic", state_topic=state_topic,
+                value_template="{{ value_json." + key + " }}", **attributes, **options)
+        for key, name in (("reboot_required", "Reboot required"), ("undervoltage", "Undervoltage")):
+            add(key, "binary_sensor", name, entity_category="diagnostic", device_class="problem",
+                state_topic=state_topic,
+                availability=[{"topic": f"{self.root}/availability"},
+                              {"topic": state_topic, "value_template":
+                               "{{ 'offline' if value_json." + key + " is none else 'online' }}"}],
+                availability_mode="all",
+                value_template="{{ 'ON' if value_json." + key + " else 'OFF' }}")
+        for action in ("check", "reboot", "poweroff"):
+            if action in self.actions:
+                add(action, "button", ACTIONS[action], entity_category="config",
+                    command_topic=f"{self.root}/command/{action}", payload_press="PRESS", retain=False)
+            else:
+                components[action] = {"platform": "button"}
+        install = ({"command_topic": f"{self.root}/command/upgrade", "payload_install": "PRESS"}
+                   if "upgrade" in self.actions else {})
+        add("apt_packages", "update", "APT packages", entity_category="config", state_topic=state_topic,
+            value_template="{{ value_json.apt_update | to_json }}", **install)
+        return {
+            "device": {"identifiers": [f"pi_mqtt_{self.id}"], "name": self.config["name"],
+                       "manufacturer": "Raspberry Pi", "model": self.collector.model},
+            "origin": {"name": "pi-mqtt"},
+            "components": components,
+        }
+
+    def run_commands(self):
+        for _ in range(4):
+            try:
+                received, action = self.commands.get_nowait()
+            except Empty:
+                return
+            if time.monotonic() - received > 5 or not self.client.is_connected():
+                continue
+            try:
+                subprocess.run(["/usr/bin/systemctl", "--no-ask-password", "--no-block", "start",
+                                f"pi-mqtt-host@{action}.service"], check=True, timeout=4)
+                logging.info("Requested host action %s", action)
+            except (OSError, subprocess.SubprocessError) as error:
+                logging.warning("Host action %s could not start: %s", action, error)
+
+    def publish(self, topic, payload):
+        return self.client.publish(topic, payload, qos=1, retain=True)
+
+    def run(self):
+        self.client.connect_async(self.config["host"], self.config["port"], keepalive=30, clean_start=True)
+        self.client.loop_start()
+        next_sample = 0
+        last_packages = None
+        try:
+            while not self.stop.is_set():
+                if self.client.is_connected():
+                    refresh = self.refresh.is_set()
+                    if refresh:
+                        self.refresh.clear()
+                        discovery = self.discovery()
+                        self.publish(self.discovery_topic, json.dumps(discovery))
+                        # Empty component configs remove earlier buttons. Follow with the complete active config.
+                        if not {"check", "reboot", "poweroff"}.issubset(self.actions):
+                            discovery["components"] = {key: value for key, value in discovery["components"].items()
+                                                       if "unique_id" in value}
+                            self.publish(self.discovery_topic, json.dumps(discovery))
+                    self.run_commands()
+                    try:
+                        packages = PACKAGE_STATE.stat().st_mtime_ns
+                    except OSError:
+                        packages = None
+                    if refresh or time.monotonic() >= next_sample or packages != last_packages:
+                        try:
+                            state = self.collector.collect(self.config["services"])
+                            state["apt_update"] = update_state(state)
+                            self.publish(f"{self.root}/host", json.dumps(state))
+                            if refresh:
+                                self.publish(f"{self.root}/availability", "online")
+                        except (OSError, ValueError, IndexError, KeyError) as error:
+                            logging.warning("Could not collect host diagnostics: %s", error)
+                            if refresh:
+                                self.refresh.set()
+                        next_sample = time.monotonic() + self.config["interval"]
+                        last_packages = packages
+                self.stop.wait(1)
+        finally:
+            if self.client.is_connected():
+                result = self.publish(f"{self.root}/availability", "offline")
+                try:
+                    result.wait_for_publish(timeout=2)
+                except (RuntimeError, ValueError):
+                    pass
+                self.client.disconnect()
+            self.client.loop_stop()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--validate-config", type=Path)
+    args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    path = args.validate_config or Path(os.environ["CREDENTIALS_DIRECTORY"]) / "mqtt.json"
+    try:
+        agent = Agent(load(path))
+    except (OSError, ValueError) as error:
+        raise SystemExit(f"Invalid pi-mqtt configuration: {error}") from None
+    if not args.validate_config:
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            signal.signal(signum, lambda *_: agent.stop.set())
+        agent.run()
+
+
+if __name__ == "__main__":
+    main()
