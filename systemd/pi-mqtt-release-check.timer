@@ -1,0 +1,12 @@
+[Unit]
+Description=Check for a newer Pi MQTT GitHub release
+
+[Timer]
+OnBootSec=2min
+OnCalendar=*-*-* 00,06,12,18:00:00
+RandomizedDelaySec=1min
+Persistent=true
+Unit=pi-mqtt-release@check.service
+
+[Install]
+WantedBy=timers.target

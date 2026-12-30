@@ -6,11 +6,14 @@ import re
 import socket
 
 CONFIG = Path("/etc/pi-mqtt/mqtt.json")
+RELEASE_ACTIONS = {"release_check": "check", "release_install": "install"}
 ACTIONS = {
     "check": "Check for package updates",
     "upgrade": "Install package updates",
     "reboot": "Restart Pi",
     "poweroff": "Shut down Pi",
+    "release_check": "Check for Pi MQTT updates",
+    "release_install": "Install Pi MQTT update",
 }
 
 
@@ -43,7 +46,7 @@ def load(path=CONFIG):
             raise ValueError(f"Invalid {key}")
     actions = config["actions"]
     if not isinstance(actions, list) or any(not isinstance(a, str) or a not in ACTIONS for a in actions):
-        raise ValueError("actions must contain only check, upgrade, reboot or poweroff")
+        raise ValueError("actions must contain supported action names: " + ", ".join(ACTIONS))
     services = config["services"]
     if (not isinstance(services, list) or len(services) > 24 or
             any(not isinstance(s, str) or not re.fullmatch(r"[a-zA-Z0-9_.@:-]+\.service", s)

@@ -1,0 +1,13 @@
+[Unit]
+Description=Pi MQTT GitHub release (%i)
+Wants=network-online.target
+After=network-online.target pi-mqtt-release-recover.service
+
+[Service]
+Type=oneshot
+StateDirectory=pi-mqtt-host
+StateDirectoryMode=0755
+UMask=0077
+ExecStart=/usr/bin/python3 -Bu /usr/local/lib/pi-mqtt/release.py %i
+ExecStopPost=/bin/bash -c 'if test -f /var/lib/pi-mqtt-host/release-rollback/0/release.py; then /usr/bin/python3 -Bu /var/lib/pi-mqtt-host/release-rollback/0/release.py recover-online; elif test "$$SERVICE_RESULT" != success; then /usr/bin/python3 -Bu /usr/local/lib/pi-mqtt/release.py recover-online; fi'
+TimeoutStartSec=8min

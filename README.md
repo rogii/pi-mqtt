@@ -41,7 +41,7 @@ The installer saves settings in the root-owned `/etc/pi-mqtt/mqtt.json`. The unp
 - `tls` defaults to `true`. For a private CA, set `ca_file` to an absolute path that the service can read, for example `/etc/pi-mqtt/broker-ca.pem`.
 - `interval` sets the sampling interval in seconds and defaults to 30.
 - `services` lists systemd units to watch, for example `ssh.service` or your application service.
-- `actions` defaults to `["check", "upgrade", "reboot", "poweroff"]`. Use a subset or an empty list to limit MQTT actions. The daily timer checks for APT updates between 03:00 and 03:45 in the Pi's local time. Package installation requires a separate action.
+- `actions` defaults to `["check", "upgrade", "reboot", "poweroff", "release_check", "release_install"]`. Use a subset or an empty list to limit MQTT actions. The daily timer checks for APT updates between 03:00 and 03:45 in the Pi's local time. Package installation requires a separate action.
 - `display_controls` defaults to `true`. Set it to `false` to remove HDMI controls.
 - `discovery_prefix` must match Home Assistant and defaults to `homeassistant`.
 
@@ -97,14 +97,26 @@ On brokers with ACLs, add the discovery and display topic permissions above when
 
 ## Signed releases
 
-Each release archive has a detached signature. Use the public key for the corresponding channel from a trusted copy of this repository. A development release is a prerelease. Production release jobs require environment approval.
+Production releases use semantic version tags such as `v1.0.1` and contain a signed installer archive. To publish, update `VERSION` in a pull request, merge to `main`, and run **Device releases** from `main`. The workflow uses the production signing environment and rejects an already published or older version.
+
+To bootstrap a Pi manually from a release, download the archive and its signature from GitHub Releases. Verify the archive using the production public key from a trusted copy of this repository, then extract it and run `sudo ./install.sh`.
 
 ```sh
 openssl dgst -sha256 -verify release-keys/production.pem \
-  -signature pi-mqtt-v1.0.0.tar.gz.sig pi-mqtt-v1.0.0.tar.gz
+  -signature pi-mqtt-v1.0.1.tar.gz.sig pi-mqtt-v1.0.1.tar.gz
 ```
 
-A maintainer can run **Device releases** from `main` to build and publish a signed archive. Use a version such as `0.1.0-rc.1` for dev or `0.1.0` for production. The workflow does not install releases on any device.
+The installer records the version locally and pins the production public key at `/etc/pi-mqtt/release-key.pem`. Pi MQTT checks GitHub after boot and every six hours. **Pi MQTT version** shows the installed version, **Pi MQTT software** shows the available version and can install it, and **Check for Pi MQTT updates** checks immediately. APT maintenance is separate.
+
+On an existing Pi, run the new installer once to enable in-place updates. If `actions` is explicitly configured, add `release_check` and `release_install` to enable their Home Assistant controls. A Pi can check for releases without allowing installation from Home Assistant.
+
+The updater accepts only a newer stable release whose signature and embedded version match. It restarts Pi MQTT with the existing MQTT configuration and rolls back an unhealthy installation. No reboot is required. Check the systemd journal if Home Assistant reports an update error.
+
+```sh
+cat /usr/local/lib/pi-mqtt/VERSION
+sudo systemctl start pi-mqtt-release@check.service
+sudo journalctl -u pi-mqtt-release@check.service -u pi-mqtt-release@install.service -b
+```
 
 ## Troubleshooting
 
