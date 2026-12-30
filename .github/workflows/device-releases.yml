@@ -41,6 +41,7 @@ jobs:
           python3 -m venv "$scratch/venv"
           "$scratch/venv/bin/python" -m pip install --require-hashes -r requirements.txt
           "$scratch/venv/bin/python" -B agent.py --validate-config mqtt.example.json
+          "$scratch/venv/bin/python" -B -m unittest discover -s tests
           test -x install.sh
           test -f LICENSE
           test -f systemd/pi-mqtt.service

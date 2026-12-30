@@ -42,6 +42,7 @@ The installer saves settings in the root-owned `/etc/pi-mqtt/mqtt.json`. The unp
 - `interval` sets the sampling interval in seconds and defaults to 30.
 - `services` lists systemd units to watch, for example `ssh.service` or your application service.
 - `actions` defaults to `["check", "upgrade", "reboot", "poweroff"]`. Use a subset or an empty list to limit MQTT actions. The daily timer checks for APT updates between 03:00 and 03:45 in the Pi's local time. Package installation requires a separate action.
+- `display_controls` defaults to `true`. Set it to `false` to remove HDMI controls.
 - `discovery_prefix` must match Home Assistant and defaults to `homeassistant`.
 
 ## Broker permissions
@@ -58,15 +59,19 @@ Add the following to the existing `acl_file`. The example assumes Pi ID `pi-exam
 user pi_example
 topic write homeassistant/device/pi_mqtt_pi-example/config
 topic read homeassistant/status
+topic write homeassistant/switch/pi_mqtt_pi-example/+/config
 topic write pi-mqtt/pi-example/availability
 topic write pi-mqtt/pi-example/host
+topic write pi-mqtt/pi-example/display
 topic read pi-mqtt/pi-example/command/+
 
 user homeassistant
 topic write homeassistant/status
 topic read homeassistant/device/pi_mqtt_pi-example/config
+topic read homeassistant/switch/pi_mqtt_pi-example/+/config
 topic read pi-mqtt/pi-example/availability
 topic read pi-mqtt/pi-example/host
+topic read pi-mqtt/pi-example/display
 topic write pi-mqtt/pi-example/command/+
 ```
 
@@ -75,6 +80,20 @@ Reload the running broker after editing these files. For a systemd installation,
 Publish `PRESS` without retain to `pi-mqtt/<id>/command/<action>`. Restrict writes to the command topics to Home Assistant and authorized operators. The agent uses a fresh MQTT session on reconnect and discards retained commands. PolicyKit authorizes only the four fixed maintenance units for the agent. APT and power actions share a local lock.
 
 Discovery, host status and availability are retained. For permanent removal, stop the agent and publish an empty retained payload to the discovery topic from an authorized account. Clear the retained host and availability topics as well if you are retiring the ID.
+
+## HDMI display control
+
+Install `wlopm` on Pis with a Wayland desktop that supports the output-power protocol, such as Raspberry Pi OS with labwc.
+
+```sh
+sudo apt install wlopm
+```
+
+Pi MQTT discovers connected HDMI ports and adds an **HDMI 1** or **HDMI 2** switch for each. When both ports have a screen, it also adds **All HDMI displays**. That switch reports on when either display is on, and controls both screens together. Display state comes from the compositor. If the socket cannot reach the active local Wayland session, the switches are unavailable.
+
+Turning the switch off stops the HDMI signal through the compositor so the monitor can enter standby. The switch does not remove power from the monitor. The controls work with an active Wayland session on `seat0`. X11 and Linux text consoles cannot be controlled by this feature.
+
+On brokers with ACLs, add the discovery and display topic permissions above when upgrading. The HDMI switches accept non-retained `ON` and `OFF` on `pi-mqtt/<id>/command/hdmi_1`, `pi-mqtt/<id>/command/hdmi_2` and `pi-mqtt/<id>/command/all_hdmi`. To remove HDMI discovery at uninstall, clear the retained configs under `homeassistant/switch/pi_mqtt_<id>/` and the retained display state.
 
 ## Signed releases
 

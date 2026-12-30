@@ -1,0 +1,16 @@
+[Unit]
+Description=Read or set HDMI output power for Pi MQTT
+
+[Service]
+ExecStart=/usr/bin/python3 -Bu /usr/local/lib/pi-mqtt/display.py
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+RuntimeMaxSec=8
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_DAC_READ_SEARCH

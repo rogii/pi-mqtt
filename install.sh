@@ -47,9 +47,10 @@ chmod 0600 "$config"
 if ! id pi-mqtt >/dev/null 2>&1; then
     useradd --system --user-group --home-dir /nonexistent --shell /usr/sbin/nologin pi-mqtt
 fi
-install -m 0644 "$source_dir/"{agent,settings,telemetry,host_action}.py "$lib_dir/"
-install -m 0644 "$source_dir/systemd/"*.service "$source_dir/systemd/"*.timer /etc/systemd/system/
+install -m 0644 "$source_dir/"{agent,settings,telemetry,host_action,display}.py "$lib_dir/"
+install -m 0644 "$source_dir/systemd/"*.service "$source_dir/systemd/"*.timer "$source_dir/systemd/"*.socket /etc/systemd/system/
 install -m 0644 "$source_dir/systemd/49-pi-mqtt.rules" /etc/polkit-1/rules.d/
 systemctl daemon-reload
+systemctl enable --now pi-mqtt-display.socket
 systemctl enable pi-mqtt.service pi-mqtt-package-check.timer
 systemctl restart pi-mqtt.service pi-mqtt-package-check.timer
