@@ -63,6 +63,38 @@ class DisplayTests(unittest.TestCase):
         self.assertEqual((action, payload), ("hdmi_1", b"ON"))
         self.assertTrue(agent.commands.empty())
 
+    def test_kiosk_orientation_has_separate_controls_and_state_per_hdmi_port(self):
+        agent = self.agent()
+        agent.config["kiosk_orientation"] = True
+        outputs = {"HDMI-A-1", "HDMI-A-2"}
+        active = agent.discovery(agent.orientation_ports(outputs))["components"]
+        for port in ("hdmi_1", "hdmi_2"):
+            key = port + "_orientation"
+            self.assertEqual(active[key]["options"], ["Landscape", "Portrait"])
+            self.assertEqual(active[key]["command_topic"], f"pi-mqtt/test-pi/command/{key}")
+            self.assertEqual(active[key]["default_entity_id"], f"select.test_pi_{key}")
+
+        agent.client = SimpleNamespace(is_connected=lambda: True)
+        with TemporaryDirectory() as work, patch.object(display, "ORIENTATION_DIR", Path(work)), \
+                patch("agent.connected_hdmi", return_value=outputs), \
+                patch.object(agent, "display_state", return_value={}):
+            topic = "pi-mqtt/test-pi/command/hdmi_2_orientation"
+            agent.on_message(None, None, SimpleNamespace(topic=topic, retain=True, payload=b"Portrait"))
+            self.assertTrue(agent.commands.empty())
+            agent.on_message(None, None, SimpleNamespace(topic=topic, retain=False, payload=b"Portrait"))
+            agent.run_commands()
+            self.assertEqual(display.read_orientation("hdmi_1"), "Landscape")
+            self.assertEqual(display.read_orientation("hdmi_2"), "Portrait")
+            self.assertEqual(json.loads(agent.outbox["pi-mqtt/test-pi/display"]),
+                             {"hdmi_1_orientation": "Landscape", "hdmi_2_orientation": "Portrait"})
+
+            outputs.remove("HDMI-A-2")
+            agent.on_message(None, None, SimpleNamespace(topic=topic, retain=False, payload=b"Landscape"))
+            agent.run_commands()
+            self.assertEqual(display.read_orientation("hdmi_2"), "Portrait")
+            active = agent.discovery(agent.orientation_ports(outputs))["components"]
+            self.assertEqual(active["hdmi_2_orientation"], {"platform": "select"})
+
     @staticmethod
     def agent():
         agent = Agent.__new__(Agent)

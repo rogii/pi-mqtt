@@ -47,11 +47,12 @@ def network():
     routes6 = ip("-6", "route", "show", "default")
     interfaces = {}
     for link in links or []:
-        if link["ifname"] == "lo":
+        interface = link.get("ifname")
+        if not interface or interface == "lo":
             continue
-        interfaces[link["ifname"]] = [
+        interfaces[interface] = [
             {"family": item["family"], "address": item["local"], "prefix": item["prefixlen"]}
-            for item in link["addr_info"] if item.get("scope") == "global"
+            for item in link.get("addr_info", []) if item.get("scope") == "global"
         ]
 
     def primary(routes, family):

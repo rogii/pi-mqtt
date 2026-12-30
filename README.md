@@ -42,7 +42,8 @@ The installer saves settings in the root-owned `/etc/pi-mqtt/mqtt.json`. The unp
 - `interval` sets the sampling interval in seconds and defaults to 30.
 - `services` lists systemd units to watch, for example `ssh.service` or your application service.
 - `actions` defaults to `["check", "upgrade", "reboot", "poweroff", "release_check", "release_install"]`. Use a subset or an empty list to limit MQTT actions. The daily timer checks for APT updates between 03:00 and 03:45 in the Pi's local time. Package installation requires a separate action.
-- `display_controls` defaults to `true`. Set it to `false` to remove HDMI controls.
+- `display_controls` defaults to `true`. Set it to `false` to remove HDMI power controls.
+- `kiosk_orientation` defaults to `false`. Set it to `true` to enable the kiosk orientation selectors.
 - `discovery_prefix` must match Home Assistant and defaults to `homeassistant`.
 
 ## Broker permissions
@@ -94,6 +95,12 @@ Pi MQTT discovers connected HDMI ports and adds an **HDMI 1** or **HDMI 2** swit
 Turning the switch off stops the HDMI signal through the compositor so the monitor can enter standby. The switch does not remove power from the monitor. The controls work with an active Wayland session on `seat0`. X11 and Linux text consoles cannot be controlled by this feature.
 
 On brokers with ACLs, add the discovery and display topic permissions above when upgrading. The HDMI switches accept non-retained `ON` and `OFF` on `pi-mqtt/<id>/command/hdmi_1`, `pi-mqtt/<id>/command/hdmi_2` and `pi-mqtt/<id>/command/all_hdmi`. To remove HDMI discovery at uninstall, clear the retained configs under `homeassistant/switch/pi_mqtt_<id>/` and the retained display state.
+
+## Kiosk orientation
+
+Set `"kiosk_orientation": true` in the Pi MQTT configuration and restart the agent. Home Assistant adds a separate **HDMI 1 kiosk orientation** or **HDMI 2 kiosk orientation** configuration entity for each connected HDMI port. The choices are **Landscape** and **Portrait**. The Pi retains each port’s setting when the display is disconnected or the Pi restarts.
+
+A kiosk can read its port’s setting from `/var/lib/pi-mqtt-orientation/hdmi_1` or `/var/lib/pi-mqtt-orientation/hdmi_2`. Each file contains a single line with `Landscape` or `Portrait` after the first selection. A missing file defaults to landscape. The kiosk applies the orientation to its own display and input. For MQTT automation, send either value without retain to `pi-mqtt/<id>/command/hdmi_1_orientation` or `pi-mqtt/<id>/command/hdmi_2_orientation`. The current settings are reported on the existing display topic.
 
 ## Signed releases
 
