@@ -1,0 +1,12 @@
+[Unit]
+Description=Recover an interrupted Pi MQTT release installation
+Before=pi-mqtt.service
+ConditionPathExists=/var/lib/pi-mqtt-host/release-rollback/0/release.py
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -Bu /var/lib/pi-mqtt-host/release-rollback/0/release.py recover
+TimeoutStartSec=2min
+
+[Install]
+WantedBy=multi-user.target

@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 from queue import Empty, Full, Queue
 import signal
+import socket
 import ssl
 import subprocess
 from threading import Event
@@ -16,8 +17,11 @@ import time
 import paho.mqtt.client as mqtt
 
 from display import ALL, PORTS, POWER, connected_hdmi, local_state
-from settings import ACTIONS, load
+from release import REPORT, installed_version, status as release_status
+from settings import ACTIONS, RELEASE_ACTIONS, load
 from telemetry import Collector, PACKAGE_STATE
+
+BUTTON_ACTIONS = ("check", "reboot", "poweroff", "release_check")
 
 SENSORS = {
     "hostname": ("Hostname", {}),
@@ -49,7 +53,15 @@ SENSORS = {
                          {"json_attributes_template": "{{ value_json.package_details | to_json }}"}),
     "packages_checked": ("Last successful APT check", {"device_class": "timestamp"}),
     "package_status": ("APT maintenance status", {}),
+    "pi_mqtt_version": ("Pi MQTT version", {}),
 }
+
+
+def report_stamp(path):
+    try:
+        return path.stat().st_mtime_ns
+    except FileNotFoundError:
+        return None
 
 
 def update_state(status):
@@ -73,6 +85,7 @@ def update_state(status):
 class Agent:
     def __init__(self, config):
         self.config = config
+        self.version = installed_version(Path(__file__).resolve().parent)
         self.id = config["id"]
         self.root = f"pi-mqtt/{self.id}"
         self.birth = f'{config["discovery_prefix"]}/status'
@@ -139,7 +152,8 @@ class Agent:
 
     def device(self):
         return {"identifiers": [f"pi_mqtt_{self.id}"], "name": self.config["name"],
-                "manufacturer": "Raspberry Pi", "model": self.collector.model}
+                "manufacturer": "Raspberry Pi", "model": self.collector.model,
+                "sw_version": self.version}
 
     def discovery(self):
         components = {}
@@ -165,7 +179,7 @@ class Agent:
                                "{{ 'offline' if value_json." + key + " is none else 'online' }}"}],
                 availability_mode="all",
                 value_template="{{ 'ON' if value_json." + key + " else 'OFF' }}")
-        for action in ("check", "reboot", "poweroff"):
+        for action in BUTTON_ACTIONS:
             if action in self.actions:
                 add(action, "button", ACTIONS[action], entity_category="config",
                     command_topic=f"{self.root}/command/{action}", payload_press="PRESS", retain=False)
@@ -175,6 +189,11 @@ class Agent:
                    if "upgrade" in self.actions else {})
         add("apt_packages", "update", "APT packages", entity_category="config", state_topic=state_topic,
             value_template="{{ value_json.apt_update | to_json }}", **install)
+        release_install = ({"command_topic": f"{self.root}/command/release_install", "payload_install": "PRESS"}
+                           if "release_install" in self.actions else {})
+        add("pi_mqtt_release", "update", "Pi MQTT software", entity_category="config",
+            state_topic=state_topic, value_template="{{ value_json.pi_mqtt_release | to_json }}",
+            **release_install)
         return {
             "device": self.device(),
             "origin": {"name": "pi-mqtt"},
@@ -235,9 +254,11 @@ class Agent:
                     outputs = connected_hdmi()
                     self.publish_displays(outputs, self.display_state(outputs, power, action))
                 continue
+            unit = (f"pi-mqtt-release@{RELEASE_ACTIONS[action]}.service" if action in RELEASE_ACTIONS
+                    else f"pi-mqtt-host@{action}.service")
             try:
                 subprocess.run(["/usr/bin/systemctl", "--no-ask-password", "--no-block", "start",
-                                f"pi-mqtt-host@{action}.service"], check=True, timeout=4)
+                                unit], check=True, timeout=4)
                 logging.info("Requested host action %s", action)
             except (OSError, subprocess.SubprocessError) as error:
                 logging.warning("Host action %s could not start: %s", action, error)
@@ -248,9 +269,13 @@ class Agent:
     def run(self):
         self.client.connect_async(self.config["host"], self.config["port"], keepalive=30, clean_start=True)
         self.client.loop_start()
+        notify = os.environ.get("NOTIFY_SOCKET")
+        if notify:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notifier:
+                notifier.sendto(b"READY=1", "\0" + notify[1:] if notify.startswith("@") else notify)
         next_sample = 0
         next_display = 0
-        last_packages = None
+        last_reports = None
         try:
             while not self.stop.is_set():
                 if self.client.is_connected():
@@ -260,7 +285,7 @@ class Agent:
                         discovery = self.discovery()
                         self.publish(self.discovery_topic, json.dumps(discovery))
                         # Empty component configs remove earlier buttons. Follow with the complete active config.
-                        if not {"check", "reboot", "poweroff"}.issubset(self.actions):
+                        if not set(BUTTON_ACTIONS).issubset(self.actions):
                             discovery["components"] = {key: value for key, value in discovery["components"].items()
                                                        if "unique_id" in value}
                             self.publish(self.discovery_topic, json.dumps(discovery))
@@ -269,14 +294,13 @@ class Agent:
                         self.publish_displays(outputs, self.display_state(outputs), refresh=refresh)
                         next_display = time.monotonic() + 5
                     self.run_commands()
-                    try:
-                        packages = PACKAGE_STATE.stat().st_mtime_ns
-                    except OSError:
-                        packages = None
-                    if refresh or time.monotonic() >= next_sample or packages != last_packages:
+                    reports = tuple(map(report_stamp, (PACKAGE_STATE, REPORT)))
+                    if refresh or time.monotonic() >= next_sample or reports != last_reports:
                         try:
                             state = self.collector.collect(self.config["services"])
                             state["apt_update"] = update_state(state)
+                            state["pi_mqtt_version"] = self.version
+                            state["pi_mqtt_release"] = release_status(self.version)
                             self.publish(f"{self.root}/host", json.dumps(state))
                             if refresh:
                                 self.publish(f"{self.root}/availability", "online")
@@ -285,7 +309,7 @@ class Agent:
                             if refresh:
                                 self.refresh.set()
                         next_sample = time.monotonic() + self.config["interval"]
-                        last_packages = packages
+                        last_reports = reports
                 self.stop.wait(1)
         finally:
             if self.client.is_connected():

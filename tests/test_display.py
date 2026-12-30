@@ -70,6 +70,7 @@ class DisplayTests(unittest.TestCase):
         agent.id, agent.root, agent.birth = "test-pi", "pi-mqtt/test-pi", "homeassistant/status"
         agent.displays, agent.display_targets, agent.outbox = {}, set(), {}
         agent.collector = SimpleNamespace(model="Pi")
+        agent.version = "1.0.1"
         agent.publish = agent.outbox.__setitem__
         agent.actions, agent.commands, agent.display_enabled = set(), Queue(), True
         return agent

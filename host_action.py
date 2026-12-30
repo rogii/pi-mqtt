@@ -10,7 +10,7 @@ import sys
 import tempfile
 from datetime import datetime, timezone
 
-from settings import ACTIONS, load
+from settings import ACTIONS, RELEASE_ACTIONS, load
 
 STATE = Path("/var/lib/pi-mqtt-host")
 APT = ["/usr/bin/apt-get", "-o", "DPkg::Lock::Timeout=15"]
@@ -94,7 +94,7 @@ def main():
     if action == "record-failure":
         mark_interrupted()
         return
-    if action not in ACTIONS:
+    if action not in ACTIONS or action in RELEASE_ACTIONS:
         raise SystemExit("Unknown host action")
     if action != "check" and action not in load()["actions"]:
         raise SystemExit(f"{action} is disabled in /etc/pi-mqtt/mqtt.json")

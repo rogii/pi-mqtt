@@ -6,6 +6,6 @@
   "password": "replace-me",
   "interval": 30,
   "discovery_prefix": "homeassistant",
-  "actions": ["check", "upgrade", "reboot", "poweroff"],
+  "actions": ["check", "upgrade", "reboot", "poweroff", "release_check", "release_install"],
   "services": ["ssh.service"]
 }

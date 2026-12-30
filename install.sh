@@ -24,10 +24,10 @@ if [[ ! -f $config && ( -z $seed || ! -f $seed ) ]]; then
 fi
 
 # Debian Bookworm provides an older Paho API. Use the same pinned version on all supported Pis.
-if ! /usr/bin/python3 -c 'import venv, ensurepip' 2>/dev/null || ! command -v ip >/dev/null ||
+if ! /usr/bin/python3 -c 'import venv, ensurepip' 2>/dev/null || ! command -v ip >/dev/null || ! command -v openssl >/dev/null ||
         [[ ! -d /etc/polkit-1/rules.d || ! -r /etc/ssl/certs/ca-certificates.crt ]]; then
     apt-get update
-    apt-get install -y --no-install-recommends python3-venv iproute2 polkitd ca-certificates
+    apt-get install -y --no-install-recommends python3-venv iproute2 polkitd ca-certificates openssl
 fi
 install -d -m 0755 "$lib_dir" "$config_dir"
 if [[ ! -x $lib_dir/venv/bin/python ]]; then
@@ -47,10 +47,15 @@ chmod 0600 "$config"
 if ! id pi-mqtt >/dev/null 2>&1; then
     useradd --system --user-group --home-dir /nonexistent --shell /usr/sbin/nologin pi-mqtt
 fi
-install -m 0644 "$source_dir/"{agent,settings,telemetry,host_action,display}.py "$lib_dir/"
+install -m 0644 "$source_dir/"{agent,settings,telemetry,host_action,display,release}.py "$lib_dir/"
+install -m 0644 "$source_dir/VERSION" "$lib_dir/VERSION"
+if [[ ! -e $config_dir/release-key.pem ]]; then
+    install -o root -g root -m 0644 "$source_dir/release-keys/production.pem" "$config_dir/release-key.pem"
+fi
 install -m 0644 "$source_dir/systemd/"*.service "$source_dir/systemd/"*.timer "$source_dir/systemd/"*.socket /etc/systemd/system/
 install -m 0644 "$source_dir/systemd/49-pi-mqtt.rules" /etc/polkit-1/rules.d/
 systemctl daemon-reload
 systemctl enable --now pi-mqtt-display.socket
-systemctl enable pi-mqtt.service pi-mqtt-package-check.timer
+systemctl enable pi-mqtt.service pi-mqtt-package-check.timer pi-mqtt-release-recover.service
+systemctl enable --now pi-mqtt-release-check.timer
 systemctl restart pi-mqtt.service pi-mqtt-package-check.timer
